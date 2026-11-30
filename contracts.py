@@ -1,7 +1,7 @@
 """Типы данных и ошибки, которыми обмениваются модули приложения."""
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal
 from enum import StrEnum
 from typing import Literal
@@ -43,6 +43,9 @@ class Quote:
         _require_positive(self.price, "price")
         if self.quoted_at.utcoffset() is None or self.received_at.utcoffset() is None:
             raise ValueError("Время котировки и получения должно содержать часовой пояс")
+
+    def is_fresh(self, now: datetime) -> bool:
+        return timedelta(0) <= now - self.quoted_at <= timedelta(minutes=5)
 
 
 @dataclass(frozen=True, slots=True)

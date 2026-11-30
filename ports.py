@@ -22,7 +22,9 @@ class HistoryProvider(Protocol):
 class QuoteRepository(Protocol):
     async def get_pair(self, pair_id: UUID) -> AssetPair | None: ...
 
-    async def latest(self, pair_id: UUID, *, kind: SeriesKind) -> Quote | None: ...
+    async def latest(
+            self, pair_id: UUID, *, kind: SeriesKind, source: str | None = None
+    ) -> Quote | None: ...
 
     async def get_series(
         self, pair_id: UUID, start: datetime, end: datetime, *, kind: SeriesKind

@@ -16,12 +16,13 @@ from infrastructure.db.pair_catalog import list_enabled_pairs
 from infrastructure.db.session_repository import PostgresSessionRepository
 from infrastructure.db.unit_of_work import build_open_uow
 from infrastructure.providers.currencyapi import DEFAULT_BASE_URL, CurrencyApiQuoteProvider
+from infrastructure.providers.market_fallbacks import MarketFallbackQuoteProvider
 from market import DEFAULT_UPDATE_TIME_UTC, FiatCacheSyncWorker, build_market
 from ports import Scheduler, SessionRepository
 from services import RateService
 from telegram_menu import create_menu_router
 from telegram_pair_selection import create_pair_selection_router
-from telegram_rates import RATE_SECTION, create_rate_router, render_rate_for_session
+from telegram_rates import RATE_TITLES, create_rate_router, render_rate_for_session
 
 
 class _UnconfiguredPort:
@@ -71,7 +72,7 @@ def create_dispatcher(
     if rate_service is not None:
 
         async def render_selected(session: DialogSession):
-            if session.state == RATE_SECTION:
+            if session.state in RATE_TITLES:
                 return await render_rate_for_session(session, rate_service)
             return None
 
@@ -94,7 +95,7 @@ async def main() -> None:
 
     engine = create_async_engine(database_url)
     session_factory = async_sessionmaker(engine, expire_on_commit=False)
-    http_client = httpx.AsyncClient(timeout=2.0)
+    http_client = httpx.AsyncClient(timeout=15.0)
     clock = UtcClock()
     unconfigured = _UnconfiguredPort()
 
@@ -104,13 +105,20 @@ async def main() -> None:
 
     worker_task: asyncio.Task[None] | None = None
     try:
+        refresh_provider = MarketFallbackQuoteProvider(
+            http_client,
+            environ.get("TWELVEDATA_API_KEY", ""),
+            clock,
+        )
+        currencyapi = CurrencyApiQuoteProvider(
+            http_client,
+            currencyapi_key,
+            clock,
+            base_url=currencyapi_base_url,
+        )
+
         adapters = Adapters(
-            quote_provider=CurrencyApiQuoteProvider(
-                http_client,
-                currencyapi_key,
-                clock,
-                base_url=currencyapi_base_url,
-            ),
+            quote_provider=refresh_provider,
             history_provider=unconfigured,
             open_uow=build_open_uow(session_factory),
             scheduler=IntervalScheduler(30.0),
@@ -119,16 +127,14 @@ async def main() -> None:
         )
         app = build_application(
             adapters,
-            build_market=lambda qp, uow, clk: build_market(
-                qp, uow, clk, update_time_utc=update_time_utc
-            ),
+            build_market=build_market,
             build_dynamics=lambda *_: unconfigured,
             build_alerts=lambda *_: unconfigured,
             build_bot=lambda services, *_: create_dispatcher(
                 session_factory, services.market.rates
             ),
             build_worker=lambda _services, deps: FiatCacheSyncWorker(
-                deps.quote_provider,
+                currencyapi,
                 deps.open_uow,
                 deps.clock,
                 deps.scheduler,

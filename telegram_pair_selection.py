@@ -211,7 +211,9 @@ def advance_selection(
 
     raise AppError(
         ErrorCode.UNSUPPORTED_ASSET,
-        UNSUPPORTED_ASSET,
+        "Криптовалюта не поддерживается"
+        if kind == "crypto" and session.state == BASE
+        else UNSUPPORTED_ASSET,
         retryable=False,
         correlation_id=uuid4(),
     )

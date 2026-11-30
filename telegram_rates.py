@@ -20,6 +20,7 @@ from telegram_menu import BACK, HOME, STALE_BUTTON, OpenDialog
 
 REFRESH = "r:refresh"
 RATE_SECTION = "rate"
+RATE_TITLES = {RATE_SECTION: "Курс валют", "crypto": "Курс криптовалют"}
 
 
 def format_rate_value(price: Decimal) -> str:
@@ -51,13 +52,14 @@ def _rate_keyboard(version: int) -> InlineKeyboardMarkup:
 
 
 def format_rate_screen(
-    session: DialogSession, quote: Quote
+    session: DialogSession, quote: Quote, *, saved: bool = False
 ) -> tuple[str, InlineKeyboardMarkup]:
     base_code = session.payload["base_code"]
     quote_code = session.payload["quote_code"]
     quoted_utc = quote.quoted_at.astimezone(UTC).strftime("%d.%m.%Y %H:%M UTC")
+    heading = "Последний сохранённый курс" if saved else RATE_TITLES[session.state]
     text = (
-        f"Курс валют\n"
+        f"{heading}\n"
         f"{base_code}/{quote_code}\n"
         f"1 {base_code} = {format_rate_value(quote.price)} {quote_code}\n"
         f"Источник: {quote.source}\n"
@@ -71,19 +73,23 @@ def format_rate_error_screen(
 ) -> tuple[str, InlineKeyboardMarkup]:
     base_code = session.payload["base_code"]
     quote_code = session.payload["quote_code"]
-    text = f"Курс валют\n{base_code}/{quote_code}\n\n{error.user_message}"
+    text = f"{RATE_TITLES[session.state]}\n{base_code}/{quote_code}\n\n{error.user_message}"
     return text, _rate_keyboard(session.version)
 
 
 async def render_rate_for_session(
-    session: DialogSession, rate_service: RateService
+    session: DialogSession, rate_service: RateService, *, refresh: bool = False
 ) -> tuple[str, InlineKeyboardMarkup]:
     pair_id = UUID(str(session.payload["pair_id"]))
+    fetch_live = refresh or session.state == "crypto"
     try:
-        quote = await rate_service.get_current(pair_id)
+        if fetch_live:
+            quote = await rate_service.refresh_current(pair_id)
+        else:
+            quote = await rate_service.get_current(pair_id)
     except AppError as error:
         return format_rate_error_screen(session, error)
-    return format_rate_screen(session, quote)
+    return format_rate_screen(session, quote, saved=not fetch_live)
 
 
 def create_rate_router(
@@ -108,19 +114,19 @@ def create_rate_router(
         if (
             current is None
             or version != str(current.version)
-            or current.state != RATE_SECTION
+            or current.state not in RATE_TITLES
             or "pair_id" not in current.payload
         ):
             await query.answer(STALE_BUTTON)
             return
 
-        title, markup = await render_rate_for_session(current, rate_service)
+        title, markup = await render_rate_for_session(current, rate_service, refresh=True)
         try:
             await message.edit_text(title, reply_markup=markup)
         except TelegramBadRequest as exc:
             if "message is not modified" not in str(exc).lower():
                 raise
-            await query.answer("Данные актуальны")
+            await query.answer("Курс не изменился")
             return
 
         await query.answer()

@@ -4,7 +4,6 @@ from collections.abc import Awaitable, Callable, Sequence
 from datetime import UTC, datetime, time as dt_time, timedelta
 from decimal import Decimal
 import logging
-import time
 from uuid import UUID, uuid4
 
 from application import MarketServices
@@ -29,16 +28,16 @@ def latest_cycle_start(now: datetime, update_time_utc: dt_time = DEFAULT_UPDATE_
     return candidate - timedelta(days=1)
 
 
-def effective_cache_boundary(
-    now: datetime,
-    update_time_utc: dt_time = DEFAULT_UPDATE_TIME_UTC,
-    sync_window: timedelta = DEFAULT_SYNC_WINDOW,
-) -> datetime:
-    """Return the minimum received_at timestamp considered valid for the active daily cycle."""
-    cycle_start = latest_cycle_start(now, update_time_utc)
-    if now.astimezone(UTC) < cycle_start + sync_window:
-        return cycle_start - timedelta(days=1)
-    return cycle_start
+# def effective_cache_boundary(
+#     now: datetime,
+#     update_time_utc: dt_time = DEFAULT_UPDATE_TIME_UTC,
+#     sync_window: timedelta = DEFAULT_SYNC_WINDOW,
+# ) -> datetime:
+#     """Return the minimum received_at timestamp considered valid for the active daily cycle."""
+#     cycle_start = latest_cycle_start(now, update_time_utc)
+#     if now.astimezone(UTC) < cycle_start + sync_window:
+#         return cycle_start - timedelta(days=1)
+#     return cycle_start
 
 
 class _UnimplementedConversionService(ConversionService):
@@ -49,31 +48,17 @@ class _UnimplementedConversionService(ConversionService):
 
 
 class MarketRateService(RateService):
-    """Serves daily-cached live quotes from PostgreSQL and populates on miss/cycle rollover."""
-
     def __init__(
         self,
-        quote_provider: QuoteProvider,
+        refresh_provider: QuoteProvider,
         open_uow: OpenUnitOfWork,
         clock: Clock,
-        *,
-        update_time_utc: dt_time = DEFAULT_UPDATE_TIME_UTC,
-        sync_window: timedelta = DEFAULT_SYNC_WINDOW,
     ) -> None:
-        self._quote_provider = quote_provider
+        self._refresh_provider = refresh_provider
         self._open_uow = open_uow
         self._clock = clock
-        self._update_time_utc = update_time_utc
-        self._sync_window = sync_window
 
-    def _is_cached_for_cycle(self, quote: Quote, now: datetime) -> bool:
-        boundary = effective_cache_boundary(now, self._update_time_utc, self._sync_window)
-        return quote.received_at.astimezone(UTC) >= boundary
-
-    async def get_current(self, pair_id: UUID) -> Quote:
-        correlation_id = uuid4()
-        started = time.monotonic()
-
+    async def _read_cached(self, pair_id: UUID) -> tuple[AssetPair, Quote | None]:
         async with self._open_uow() as uow:
             pair = await uow.quotes.get_pair(pair_id)
             if pair is None:
@@ -81,46 +66,50 @@ class MarketRateService(RateService):
                     ErrorCode.INVALID_PAIR,
                     PAIR_NOT_FOUND_MESSAGE,
                     retryable=False,
-                    correlation_id=correlation_id,
+                    correlation_id=uuid4(),
                 )
-            cached = await uow.quotes.latest(pair_id, kind="live")
+            return pair, await uow.quotes.latest(pair_id, kind="live")
 
-        now = self._clock.now()
-        if cached is not None and self._is_cached_for_cycle(cached, now):
-            logger.info(
-                "rate cache hit",
-                extra={
-                    "correlation_id": str(correlation_id),
-                    "operation": "rate.get_current",
-                    "pair_id": str(pair_id),
-                    "duration_ms": round((time.monotonic() - started) * 1000, 2),
-                },
-            )
+    @staticmethod
+    def _unavailable(
+        pair: AssetPair, code: ErrorCode = ErrorCode.QUOTE_UNAVAILABLE
+    ) -> AppError:
+        message = (
+            "Криптовалютные данные временно недоступны. Попробуйте позже."
+            if pair.kind == "crypto"
+            else QUOTE_UNAVAILABLE_MESSAGE
+        )
+        return AppError(code, message, retryable=True, correlation_id=uuid4())
+
+    async def get_current(self, pair_id: UUID) -> Quote:
+        pair, cached = await self._read_cached(pair_id)
+        if cached is None:
+            raise self._unavailable(pair)
+        return cached
+
+    async def refresh_current(self, pair_id: UUID) -> Quote:
+        pair, cached = await self._read_cached(pair_id)
+        if cached is not None and cached.is_fresh(self._clock.now()):
             return cached
 
-        quotes = await self._quote_provider.get_batch([pair])
-        quote = next((item for item in quotes if item.pair_id == pair.id), None)
-        if quote is None:
-            raise AppError(
+        try:
+            quotes = await self._refresh_provider.get_batch([pair])
+            quote = next((item for item in quotes if item.pair_id == pair_id), None)
+            if quote is None:
+                raise self._unavailable(pair)
+            if not quote.is_fresh(self._clock.now()):
+                raise self._unavailable(pair, ErrorCode.STALE_QUOTE)
+        except AppError as error:
+            if pair.kind == "crypto" and error.code in (
                 ErrorCode.QUOTE_UNAVAILABLE,
-                QUOTE_UNAVAILABLE_MESSAGE,
-                retryable=True,
-                correlation_id=correlation_id,
-            )
+                ErrorCode.STALE_QUOTE,
+            ):
+                raise self._unavailable(pair, error.code) from error
+            raise
 
         async with self._open_uow() as uow:
-            await uow.quotes.save(quotes, kind="live")
+            await uow.quotes.save([quote], kind="live")
             await uow.commit()
-
-        logger.info(
-            "rate cache updated on miss",
-            extra={
-                "correlation_id": str(correlation_id),
-                "operation": "rate.get_current",
-                "pair_id": str(pair_id),
-                "duration_ms": round((time.monotonic() - started) * 1000, 2),
-            },
-        )
         return quote
 
 
@@ -166,7 +155,9 @@ class FiatCacheSyncWorker:
         needs_sync = False
         async with self._open_uow() as uow:
             for pair in fiat_pairs:
-                cached = await uow.quotes.latest(pair.id, kind="live")
+                cached = await uow.quotes.latest(
+                    pair.id, kind="live", source="currencyapi"
+                )
                 if cached is None or cached.received_at.astimezone(UTC) < cycle_start:
                     needs_sync = True
                     break
@@ -272,21 +263,11 @@ class FiatCacheSyncWorker:
 
 
 def build_market(
-    quote_provider: QuoteProvider,
+    refresh_provider: QuoteProvider,
     open_uow: OpenUnitOfWork,
     clock: Clock,
-    *,
-    update_time_utc: dt_time = DEFAULT_UPDATE_TIME_UTC,
-    sync_window: timedelta = DEFAULT_SYNC_WINDOW,
 ) -> MarketServices:
-    """Factory matching application.build_application signature."""
     return MarketServices(
-        rates=MarketRateService(
-            quote_provider,
-            open_uow,
-            clock,
-            update_time_utc=update_time_utc,
-            sync_window=sync_window,
-        ),
+        rates=MarketRateService(refresh_provider, open_uow, clock),
         conversion=_UnimplementedConversionService(),
     )

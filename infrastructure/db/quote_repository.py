@@ -35,9 +35,12 @@ class PostgresQuoteRepository:
             received_at=row.received_at,
         )
 
-    async def latest(self, pair_id: UUID, *, kind: SeriesKind) -> Quote | None:
+    async def latest(
+            self, pair_id: UUID, *, kind: SeriesKind, source: str | None = None
+    ) -> Quote | None:
         if kind not in ("live", "hour"):
             raise ValueError("Неизвестный тип ряда котировок")
+
         statement = (
             select(QuoteModel)
             .where(QuoteModel.pair_id == pair_id, QuoteModel.series_kind == kind)
@@ -48,6 +51,9 @@ class PostgresQuoteRepository:
             )
             .limit(1)
         )
+        if source is not None:
+            statement = statement.where(QuoteModel.source == source)
+
         row = (await self._session.execute(statement)).scalar_one_or_none()
         return self._to_contract(row) if row is not None else None
 
@@ -109,5 +115,6 @@ class PostgresQuoteRepository:
                 "price": statement.excluded.price,
                 "received_at": statement.excluded.received_at,
             },
+            where=QuoteModel.received_at <= statement.excluded.received_at,
         )
         await self._session.execute(statement)
