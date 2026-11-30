@@ -6,9 +6,9 @@
   <component name="ChangeListManager">
     <list default="true" id="72f7666f-52a8-42d7-bf5f-4f64e035274d" name="Changes" comment="">
       <change beforePath="$PROJECT_DIR$/.idea/workspace.xml" beforeDir="false" afterPath="$PROJECT_DIR$/.idea/workspace.xml" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/infrastructure/db/alert_repository.py" beforeDir="false" afterPath="$PROJECT_DIR$/infrastructure/db/alert_repository.py" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/tests/test_alert_repository.py" beforeDir="false" afterPath="$PROJECT_DIR$/tests/test_alert_repository.py" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/tests/test_outbox_repository.py" beforeDir="false" afterPath="$PROJECT_DIR$/tests/test_outbox_repository.py" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/infrastructure/db/quote_repository.py" beforeDir="false" afterPath="$PROJECT_DIR$/infrastructure/db/quote_repository.py" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/requirements.txt" beforeDir="false" afterPath="$PROJECT_DIR$/requirements.txt" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/tests/test_migrations.py" beforeDir="false" afterPath="$PROJECT_DIR$/tests/test_migrations.py" afterDir="false" />
     </list>
     <option name="SHOW_DIALOG" value="false" />
     <option name="HIGHLIGHT_CONFLICTS" value="true" />
@@ -34,19 +34,19 @@
     <option name="hideEmptyMiddlePackages" value="true" />
     <option name="showLibraryContents" value="true" />
   </component>
-  <component name="PropertiesComponent"><![CDATA[{
-  "keyToString": {
-    "ModuleVcsDetector.initialDetectionPerformed": "true",
-    "Python tests.Python tests in test_alert_repository.py.executor": "Run",
-    "Python tests.Python tests in test_outbox_repository.py.executor": "Run",
-    "RunOnceActivity.ShowReadmeOnStart": "true",
-    "RunOnceActivity.TerminalTabsStorage.copyFrom.TerminalArrangementManager.252": "true",
-    "RunOnceActivity.git.unshallow": "true",
-    "git-widget-placeholder": "KURS-20",
-    "ignore.virus.scanning.warn.message": "true",
-    "last_opened_file_path": "C:/Users/polli/kurs-mayak"
+  <component name="PropertiesComponent">{
+  &quot;keyToString&quot;: {
+    &quot;ModuleVcsDetector.initialDetectionPerformed&quot;: &quot;true&quot;,
+    &quot;Python tests.Python tests in test_alert_repository.py.executor&quot;: &quot;Run&quot;,
+    &quot;Python tests.Python tests in test_outbox_repository.py.executor&quot;: &quot;Run&quot;,
+    &quot;RunOnceActivity.ShowReadmeOnStart&quot;: &quot;true&quot;,
+    &quot;RunOnceActivity.TerminalTabsStorage.copyFrom.TerminalArrangementManager.252&quot;: &quot;true&quot;,
+    &quot;RunOnceActivity.git.unshallow&quot;: &quot;true&quot;,
+    &quot;git-widget-placeholder&quot;: &quot;KURS-20&quot;,
+    &quot;ignore.virus.scanning.warn.message&quot;: &quot;true&quot;,
+    &quot;last_opened_file_path&quot;: &quot;C:/Users/polli/kurs-mayak&quot;
   }
-}]]></component>
+}</component>
   <component name="SharedIndexes">
     <attachedChunks>
       <set>
