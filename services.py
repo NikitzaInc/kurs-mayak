@@ -21,6 +21,8 @@ from contracts import (
 class RateService(Protocol):
     async def get_current(self, pair_id: UUID) -> Quote: ...
 
+    async def refresh_current(self, pair_id: UUID) -> Quote: ...
+
 
 class ConversionService(Protocol):
     async def convert(
