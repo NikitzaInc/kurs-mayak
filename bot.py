@@ -1,20 +1,59 @@
 import asyncio
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
+from datetime import UTC, time as dt_time
 from os import environ
+from typing import Any
 from uuid import UUID
 
 from aiogram import Bot, Dispatcher
+import httpx
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+from application import Adapters, UtcClock, build_application
+from contracts import DialogSession
 from infrastructure.db.pair_catalog import list_enabled_pairs
 from infrastructure.db.session_repository import PostgresSessionRepository
-from ports import SessionRepository
+from infrastructure.db.unit_of_work import build_open_uow
+from infrastructure.providers.currencyapi import DEFAULT_BASE_URL, CurrencyApiQuoteProvider
+from market import DEFAULT_UPDATE_TIME_UTC, FiatCacheSyncWorker, build_market
+from ports import Scheduler, SessionRepository
+from services import RateService
 from telegram_menu import create_menu_router
 from telegram_pair_selection import create_pair_selection_router
+from telegram_rates import RATE_SECTION, create_rate_router, render_rate_for_session
 
 
-def create_dispatcher(sessions: async_sessionmaker) -> Dispatcher:
+class _UnconfiguredPort:
+    """Placeholder for ports wired in later slices (dynamics, alerts)."""
+
+    def __getattr__(self, name: str) -> Any:
+        raise NotImplementedError(f"Порт {name} ещё не подключён")
+
+
+class IntervalScheduler(Scheduler):
+    """Asyncio scheduler waking up every fixed interval."""
+
+    def __init__(self, interval_seconds: float = 30.0) -> None:
+        if interval_seconds <= 0:
+            raise ValueError("interval_seconds должен быть положительным")
+        self._interval_seconds = interval_seconds
+
+    async def tick(self) -> None:
+        await asyncio.sleep(self._interval_seconds)
+
+
+def parse_update_time_utc(raw: str | None) -> dt_time:
+    """Parse CURRENCYAPI_UPDATE_UTC ('HH:MM' or 'HH:MM:SS') into aware UTC time."""
+    if raw is None or not raw.strip():
+        return DEFAULT_UPDATE_TIME_UTC
+    parsed = dt_time.fromisoformat(raw.strip())
+    return parsed.replace(tzinfo=UTC)
+
+
+def create_dispatcher(
+    sessions: async_sessionmaker, rate_service: RateService | None = None
+) -> Dispatcher:
     @asynccontextmanager
     async def open_dialog(
         telegram_user_id: int, chat_id: int, create: bool
@@ -28,20 +67,84 @@ def create_dispatcher(sessions: async_sessionmaker) -> Dispatcher:
         async with sessions() as session:
             return await list_enabled_pairs(session)
 
+    render_selected = None
+    if rate_service is not None:
+
+        async def render_selected(session: DialogSession):
+            if session.state == RATE_SECTION:
+                return await render_rate_for_session(session, rate_service)
+            return None
+
     dispatcher = Dispatcher()
-    dispatcher.include_router(create_pair_selection_router(open_dialog, load_pairs))
+    dispatcher.include_router(
+        create_pair_selection_router(open_dialog, load_pairs, render_selected=render_selected)
+    )
+    if rate_service is not None:
+        dispatcher.include_router(create_rate_router(open_dialog, rate_service))
     dispatcher.include_router(create_menu_router(open_dialog))
     return dispatcher
 
 
 async def main() -> None:
     token = environ["BOT_TOKEN"]
-    engine = create_async_engine(environ["DATABASE_URL"])
+    database_url = environ["DATABASE_URL"]
+    currencyapi_key = environ["CURRENCYAPI_KEY"]
+    currencyapi_base_url = environ.get("CURRENCYAPI_BASE_URL", DEFAULT_BASE_URL)
+    update_time_utc = parse_update_time_utc(environ.get("CURRENCYAPI_UPDATE_UTC"))
+
+    engine = create_async_engine(database_url)
+    session_factory = async_sessionmaker(engine, expire_on_commit=False)
+    http_client = httpx.AsyncClient(timeout=2.0)
+    clock = UtcClock()
+    unconfigured = _UnconfiguredPort()
+
+    async def load_pairs():
+        async with session_factory() as session:
+            return await list_enabled_pairs(session)
+
+    worker_task: asyncio.Task[None] | None = None
     try:
-        dispatcher = create_dispatcher(async_sessionmaker(engine))
+        adapters = Adapters(
+            quote_provider=CurrencyApiQuoteProvider(
+                http_client,
+                currencyapi_key,
+                clock,
+                base_url=currencyapi_base_url,
+            ),
+            history_provider=unconfigured,
+            open_uow=build_open_uow(session_factory),
+            scheduler=IntervalScheduler(30.0),
+            messenger=unconfigured,
+            clock=clock,
+        )
+        app = build_application(
+            adapters,
+            build_market=lambda qp, uow, clk: build_market(
+                qp, uow, clk, update_time_utc=update_time_utc
+            ),
+            build_dynamics=lambda *_: unconfigured,
+            build_alerts=lambda *_: unconfigured,
+            build_bot=lambda services, *_: create_dispatcher(
+                session_factory, services.market.rates
+            ),
+            build_worker=lambda _services, deps: FiatCacheSyncWorker(
+                deps.quote_provider,
+                deps.open_uow,
+                deps.clock,
+                deps.scheduler,
+                load_pairs,
+                update_time_utc=update_time_utc,
+            ),
+        )
+        worker_task = asyncio.create_task(app.worker.run_forever())
         async with Bot(token) as bot:
-            await dispatcher.start_polling(bot, close_bot_session=False)
+            await app.bot.start_polling(bot, close_bot_session=False)
     finally:
+        if worker_task is not None:
+            worker_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await worker_task
+        await http_client.aclose()
         await engine.dispose()
 
 

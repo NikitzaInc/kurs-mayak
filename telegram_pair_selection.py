@@ -25,6 +25,9 @@ from telegram_menu import (
 
 
 type LoadPairs = Callable[[], Awaitable[Sequence[AssetPair]]]
+type RenderSelected = Callable[
+    [DialogSession], Awaitable[tuple[str, InlineKeyboardMarkup] | None]
+]
 
 KIND = "pair:kind"
 BASE = "pair:base"
@@ -217,6 +220,8 @@ def advance_selection(
 def create_pair_selection_router(
     open_dialog: OpenDialog,
     load_pairs: LoadPairs,
+    *,
+    render_selected: RenderSelected | None = None,
 ) -> Router:
     router = Router(name="pair_selection")
 
@@ -277,11 +282,20 @@ def create_pair_selection_router(
             await query.answer(error.user_message, show_alert=True)
             return
 
+        rendered_screen: tuple[str, InlineKeyboardMarkup] | None = None
         if saved.state == MENU:
-            title, markup = screen(saved)
-        else:
-            title, markup = selection_screen(saved, pairs)
+            rendered_screen = screen(saved)
+        elif (
+            render_selected is not None
+            and saved.state in SECTIONS
+            and "pair_id" in saved.payload
+        ):
+            rendered_screen = await render_selected(saved)
 
+        if rendered_screen is None:
+            rendered_screen = selection_screen(saved, pairs)
+
+        title, markup = rendered_screen
         await query.answer()
         await message.edit_text(title, reply_markup=markup)
 

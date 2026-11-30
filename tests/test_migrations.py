@@ -11,6 +11,7 @@ def test_migration_history_is_catalog_then_quotes() -> None:
 
     revisions = list(scripts.walk_revisions())
     assert [revision.revision for revision in revisions] == [
+        "0003_alerts_and_outbox",
         "0002_quotes_storage",
         "0001_catalog_and_sessions",
     ]
@@ -21,4 +22,5 @@ def test_migration_history_is_catalog_then_quotes() -> None:
     assert {path.name for path in migration_files} == {
         "0001_catalog_and_sessions.py",
         "0002_quotes_storage.py",
+        "0003_alerts_and_outbox.py",
     }
