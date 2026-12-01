@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from application import Adapters, UtcClock, build_application
 from contracts import DialogSession
+from dynamics import HourlyDynamicsService
 from infrastructure.db.pair_catalog import list_enabled_pairs
 from infrastructure.db.session_repository import PostgresSessionRepository
 from infrastructure.db.unit_of_work import build_open_uow
@@ -19,14 +20,15 @@ from infrastructure.providers.currencyapi import DEFAULT_BASE_URL, CurrencyApiQu
 from infrastructure.providers.market_fallbacks import MarketFallbackQuoteProvider
 from market import DEFAULT_UPDATE_TIME_UTC, FiatCacheSyncWorker, build_market
 from ports import Scheduler, SessionRepository
-from services import RateService
+from services import DynamicsService, RateService
+from telegram_dynamics import DYNAMICS, create_dynamics_router, period_screen
 from telegram_menu import create_menu_router
 from telegram_pair_selection import create_pair_selection_router
 from telegram_rates import RATE_TITLES, create_rate_router, render_rate_for_session
 
 
 class _UnconfiguredPort:
-    """Placeholder for ports wired in later slices (dynamics, alerts)."""
+    """Placeholder for ports wired in later slices (history loading, alerts)."""
 
     def __getattr__(self, name: str) -> Any:
         raise NotImplementedError(f"Порт {name} ещё не подключён")
@@ -53,7 +55,9 @@ def parse_update_time_utc(raw: str | None) -> dt_time:
 
 
 def create_dispatcher(
-    sessions: async_sessionmaker, rate_service: RateService | None = None
+    sessions: async_sessionmaker,
+    rate_service: RateService | None = None,
+    dynamics_service: DynamicsService | None = None,
 ) -> Dispatcher:
     @asynccontextmanager
     async def open_dialog(
@@ -68,13 +72,12 @@ def create_dispatcher(
         async with sessions() as session:
             return await list_enabled_pairs(session)
 
-    render_selected = None
-    if rate_service is not None:
-
-        async def render_selected(session: DialogSession):
-            if session.state in RATE_TITLES:
-                return await render_rate_for_session(session, rate_service)
-            return None
+    async def render_selected(session: DialogSession):
+        if dynamics_service is not None and session.state == DYNAMICS:
+            return period_screen(session)
+        if rate_service is not None and session.state in RATE_TITLES:
+            return await render_rate_for_session(session, rate_service)
+        return None
 
     dispatcher = Dispatcher()
     dispatcher.include_router(
@@ -82,6 +85,8 @@ def create_dispatcher(
     )
     if rate_service is not None:
         dispatcher.include_router(create_rate_router(open_dialog, rate_service))
+    if dynamics_service is not None:
+        dispatcher.include_router(create_dynamics_router(open_dialog, dynamics_service))
     dispatcher.include_router(create_menu_router(open_dialog))
     return dispatcher
 
@@ -128,10 +133,10 @@ async def main() -> None:
         app = build_application(
             adapters,
             build_market=build_market,
-            build_dynamics=lambda *_: unconfigured,
+            build_dynamics=lambda _provider, open_uow, clock: HourlyDynamicsService(open_uow, clock),
             build_alerts=lambda *_: unconfigured,
             build_bot=lambda services, *_: create_dispatcher(
-                session_factory, services.market.rates
+                session_factory, services.market.rates, dynamics_service=services.dynamics
             ),
             build_worker=lambda _services, deps: FiatCacheSyncWorker(
                 currencyapi,

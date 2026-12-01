@@ -1,4 +1,4 @@
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import AbstractAsyncContextManager
 from uuid import UUID
 
@@ -27,6 +27,15 @@ HOME = "n:home"
 STALE_BUTTON = "Кнопка устарела. Используйте последнее меню или отправьте /start."
 
 
+def versioned_keyboard(buttons: Sequence[tuple[str, str]], version: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text=label, callback_data=f"{route}:{version}")]
+            for label, route in buttons
+        ]
+    )
+
+
 def screen(session: DialogSession) -> tuple[str, InlineKeyboardMarkup]:
     if session.state == MENU:
         title = "Главное меню"
@@ -35,12 +44,7 @@ def screen(session: DialogSession) -> tuple[str, InlineKeyboardMarkup]:
         title = SECTIONS[session.state]
         buttons = [("Назад", BACK), ("Главное меню", HOME)]
 
-    return title, InlineKeyboardMarkup(
-        inline_keyboard=[
-            [InlineKeyboardButton(text=label, callback_data=f"{route}:{session.version}")]
-            for label, route in buttons
-        ]
-    )
+    return title, versioned_keyboard(buttons, session.version)
 
 
 def create_menu_router(open_dialog: OpenDialog) -> Router:
