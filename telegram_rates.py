@@ -1,4 +1,4 @@
-"""Telegram presentation and refresh handler for current fiat rates."""
+"""Telegram presentation and refresh handler for current quotes."""
 
 from datetime import UTC
 from decimal import Decimal, ROUND_HALF_UP
@@ -52,14 +52,13 @@ def _rate_keyboard(version: int) -> InlineKeyboardMarkup:
 
 
 def format_rate_screen(
-    session: DialogSession, quote: Quote, *, saved: bool = False
+    session: DialogSession, quote: Quote
 ) -> tuple[str, InlineKeyboardMarkup]:
     base_code = session.payload["base_code"]
     quote_code = session.payload["quote_code"]
     quoted_utc = quote.quoted_at.astimezone(UTC).strftime("%d.%m.%Y %H:%M UTC")
-    heading = "Последний сохранённый курс" if saved else RATE_TITLES[session.state]
     text = (
-        f"{heading}\n"
+        f"{RATE_TITLES[session.state]}\n"
         f"{base_code}/{quote_code}\n"
         f"1 {base_code} = {format_rate_value(quote.price)} {quote_code}\n"
         f"Источник: {quote.source}\n"
@@ -81,15 +80,14 @@ async def render_rate_for_session(
     session: DialogSession, rate_service: RateService, *, refresh: bool = False
 ) -> tuple[str, InlineKeyboardMarkup]:
     pair_id = UUID(str(session.payload["pair_id"]))
-    fetch_live = refresh or session.state == "crypto"
     try:
-        if fetch_live:
+        if refresh:
             quote = await rate_service.refresh_current(pair_id)
         else:
             quote = await rate_service.get_current(pair_id)
     except AppError as error:
         return format_rate_error_screen(session, error)
-    return format_rate_screen(session, quote, saved=not fetch_live)
+    return format_rate_screen(session, quote)
 
 
 def create_rate_router(
@@ -126,7 +124,7 @@ def create_rate_router(
         except TelegramBadRequest as exc:
             if "message is not modified" not in str(exc).lower():
                 raise
-            await query.answer("Курс не изменился")
+            await query.answer("Данные не изменились")
             return
 
         await query.answer()

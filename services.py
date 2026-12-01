@@ -19,9 +19,13 @@ from contracts import (
 
 
 class RateService(Protocol):
-    async def get_current(self, pair_id: UUID) -> Quote: ...
+    async def get_current(self, pair_id: UUID) -> Quote:
+        """Вернуть свежую котировку из хранилища или запросить провайдера."""
+        ...
 
-    async def refresh_current(self, pair_id: UUID) -> Quote: ...
+    async def refresh_current(self, pair_id: UUID) -> Quote:
+        """Ручное обновление использует тот же пятиминутный кэш."""
+        ...
 
 
 class ConversionService(Protocol):

@@ -1,4 +1,4 @@
-"""Dispatcher tests for current fiat rate display and DB-cache refresh."""
+"""Dispatcher tests for current quote display and manual refresh."""
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -19,7 +19,13 @@ from contracts import AppError, AssetPair, DialogSession, ErrorCode, Quote
 from infrastructure.db.catalog import PAIRS
 from telegram_menu import MENU, STALE_BUTTON, create_menu_router
 from telegram_pair_selection import create_pair_selection_router
-from telegram_rates import RATE_SECTION, create_rate_router, format_rate_value, render_rate_for_session
+from telegram_rates import (
+    RATE_SECTION,
+    RATE_TITLES,
+    create_rate_router,
+    format_rate_value,
+    render_rate_for_session,
+)
 
 QUOTED_AT = datetime(2026, 11, 30, 14, 55, tzinfo=UTC)
 
@@ -47,9 +53,17 @@ class Dialogs:
 class StubRateService:
     responses: list[Quote | AppError] = field(default_factory=list)
     calls: list[UUID] = field(default_factory=list)
+    refreshes: list[UUID] = field(default_factory=list)
 
     async def get_current(self, pair_id: UUID) -> Quote:
         self.calls.append(pair_id)
+        return self._next_response()
+
+    async def refresh_current(self, pair_id: UUID) -> Quote:
+        self.refreshes.append(pair_id)
+        return self._next_response()
+
+    def _next_response(self) -> Quote:
         outcome = self.responses.pop(0)
         if isinstance(outcome, AppError):
             raise outcome
@@ -69,7 +83,7 @@ class RateBotScenario:
         self.bot.session.make_request = self.network
 
         async def render_selected(session: DialogSession):
-            if session.state == RATE_SECTION:
+            if session.state in RATE_TITLES:
                 return await render_rate_for_session(session, self.rate_service)
             return None
 
@@ -138,17 +152,23 @@ def test_format_rate_value_trims_decimal_up_to_4_decimals(raw: str, expected: st
 
 
 @pytest.mark.asyncio
-async def test_fiat_pair_selection_shows_rate_timestamp_and_refresh_button() -> None:
-    usd_rub = next(
-        p for p in PAIRS if p["base_code"] == "USD" and p["quote_code"] == "RUB"
+@pytest.mark.parametrize(
+    "section, base, quote, source",
+    [("rate", "USD", "RUB", "twelvedata"), ("crypto", "BTC", "USD", "bitstamp")],
+)
+async def test_pair_selection_shows_rate_timestamp_and_refresh_button(
+    section: str, base: str, quote: str, source: str
+) -> None:
+    pair_id = next(
+        p for p in PAIRS if p["base_code"] == base and p["quote_code"] == quote
     )["id"]
     service = StubRateService(
         responses=[
-            Quote(usd_rub, Decimal("95.500000"), "currencyapi", QUOTED_AT, QUOTED_AT),
+            Quote(pair_id, Decimal("95.500000"), source, QUOTED_AT, QUOTED_AT),
             Quote(
-                usd_rub,
+                pair_id,
                 Decimal("96.12345"),
-                "currencyapi",
+                source,
                 QUOTED_AT.replace(minute=57),
                 QUOTED_AT.replace(minute=57),
             ),
@@ -156,14 +176,14 @@ async def test_fiat_pair_selection_shows_rate_timestamp_and_refresh_button() -> 
     )
     scenario = RateBotScenario(service)
 
-    await scenario.click("m:rate")
-    await scenario.click("b:USD")
-    calls = await scenario.click("q:RUB")
+    await scenario.click(f"m:{section}")
+    await scenario.click(f"b:{base}")
+    calls = await scenario.click(f"q:{quote}")
 
     edited = next(c for c in calls if isinstance(c, EditMessageText))
-    assert "USD/RUB" in edited.text
-    assert "1 USD = 95.5 RUB" in edited.text
-    assert "Источник: currencyapi" in edited.text
+    assert edited.text.startswith(f"{RATE_TITLES[section]}\n{base}/{quote}\n")
+    assert f"1 {base} = 95.5 {quote}" in edited.text
+    assert f"Источник: {source}" in edited.text
     assert "30.11.2026 14:55 UTC" in edited.text
     buttons = [row[0] for row in edited.reply_markup.inline_keyboard]
     assert [b.text for b in buttons] == ["Обновить", "Назад", "Главное меню"]
@@ -172,9 +192,10 @@ async def test_fiat_pair_selection_shows_rate_timestamp_and_refresh_button() -> 
 
     refresh_calls = await scenario.click("r:refresh")
     refreshed = next(c for c in refresh_calls if isinstance(c, EditMessageText))
-    assert "1 USD = 96.1235 RUB" in refreshed.text
+    assert f"1 {base} = 96.1235 {quote}" in refreshed.text
     assert "30.11.2026 14:57 UTC" in refreshed.text
-    assert service.calls == [usd_rub, usd_rub]
+    assert service.calls == [pair_id]
+    assert service.refreshes == [pair_id]
 
 
 @pytest.mark.asyncio
@@ -241,7 +262,7 @@ async def test_stale_refresh_button_and_unchanged_message_handling() -> None:
     unchanged_calls = await scenario.click("r:refresh")
     answered = [c for c in unchanged_calls if isinstance(c, AnswerCallbackQuery)]
     assert len(answered) == 1
-    assert answered[0].text == "Данные актуальны"
+    assert answered[0].text == "Данные не изменились"
 
 
 @pytest.mark.asyncio
