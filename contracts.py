@@ -60,6 +60,8 @@ class ConversionResult:
 
 @dataclass(frozen=True, slots=True)
 class DynamicsResult:
+    """Результат анализа с границами по времени фактических котировок."""
+
     pair_id: UUID
     period_start: datetime
     period_end: datetime

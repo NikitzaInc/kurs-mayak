@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from application import Adapters, UtcClock, build_application
 from contracts import DialogSession
+from dynamics import HourlyDynamicsService
 from infrastructure.db.pair_catalog import list_enabled_pairs
 from infrastructure.db.session_repository import PostgresSessionRepository
 from infrastructure.db.unit_of_work import build_open_uow
@@ -26,7 +27,7 @@ from telegram_rates import RATE_TITLES, create_rate_router, render_rate_for_sess
 
 
 class _UnconfiguredPort:
-    """Placeholder for ports wired in later slices (dynamics, alerts)."""
+    """Placeholder for ports wired in later slices (history loading, alerts)."""
 
     def __getattr__(self, name: str) -> Any:
         raise NotImplementedError(f"Порт {name} ещё не подключён")
@@ -128,7 +129,7 @@ async def main() -> None:
         app = build_application(
             adapters,
             build_market=build_market,
-            build_dynamics=lambda *_: unconfigured,
+            build_dynamics=lambda _provider, open_uow, clock: HourlyDynamicsService(open_uow, clock),
             build_alerts=lambda *_: unconfigured,
             build_bot=lambda services, *_: create_dispatcher(
                 session_factory, services.market.rates
