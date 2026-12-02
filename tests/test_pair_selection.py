@@ -1,10 +1,11 @@
-"""KURS-23 scenarios through the real Dispatcher without Telegram network calls."""
+"""Pair selection and dynamics scenarios through the real Dispatcher."""
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
-from datetime import UTC, datetime
-from unittest.mock import AsyncMock
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+from unittest.mock import AsyncMock, create_autospec
 from uuid import UUID
 
 import pytest
@@ -13,9 +14,12 @@ from aiogram.enums import ChatType
 from aiogram.methods import AnswerCallbackQuery, EditMessageText
 from aiogram.types import CallbackQuery, Chat, Message, Update, User
 
-from contracts import AppError, AssetPair, DialogSession, ErrorCode
+from contracts import AppError, AssetPair, DialogSession, ErrorCode, Quote
 from bot import create_dispatcher
+from dynamics import HourlyDynamicsService
 from infrastructure.db.catalog import PAIRS
+from ports import Clock, QuoteRepository, UnitOfWork
+from telegram_dynamics import DYNAMICS, DYNAMICS_RESULT
 from telegram_menu import MENU, STALE_BUTTON, create_menu_router, screen
 from telegram_pair_selection import (
     BASE, KIND, QUOTE, SAME_ASSETS, UNSUPPORTED_ASSET,
@@ -124,7 +128,8 @@ async def test_every_section_selects_catalogue_pair(scenario, section) -> None:
     calls = await scenario.click(f"m:{section}")
     if section in ("dyn", "alerts"):
         assert scenario.current.state == KIND
-        assert choices(calls) == ["Валюты", "Криптовалюта", "Назад", "Главное меню"]
+        kinds = ["Валютная", "Криптовалютная"] if section == "dyn" else ["Валюты", "Криптовалюта"]
+        assert choices(calls) == [*kinds, "Назад", "Главное меню"]
         calls = await scenario.click("k:crypto")
     assert scenario.current.state == BASE
     base = "RUB" if section == "rate" else "BTC"
@@ -287,10 +292,8 @@ async def test_empty_catalogue_and_keyboard_callback_size(scenario) -> None:
     assert choices(calls) == ["Назад", "Главное меню"]
 
 
-@pytest.mark.asyncio
-async def test_application_dispatcher_connects_selection_to_existing_db_adapters(
-    scenario, monkeypatch,
-) -> None:
+@pytest.fixture
+def application_dispatcher(scenario, monkeypatch):
     import bot as entrypoint
 
     @asynccontextmanager
@@ -306,7 +309,9 @@ async def test_application_dispatcher_connects_selection_to_existing_db_adapters
 
     def make_repository(session):
         repository = AsyncMock()
-        repository.get_user_id.return_value = UUID(int=1)
+        repository.get_user_id.side_effect = lambda actor, chat, *, create: (
+            UUID(int=actor) if actor == chat else None
+        )
         repository.get.side_effect = scenario.dialogs.get
         repository.save.side_effect = scenario.dialogs.save
         return repository
@@ -314,7 +319,19 @@ async def test_application_dispatcher_connects_selection_to_existing_db_adapters
     monkeypatch.setattr(entrypoint, "PostgresSessionRepository", make_repository)
     catalogue = AsyncMock(return_value=scenario.pairs)
     monkeypatch.setattr(entrypoint, "list_enabled_pairs", catalogue)
-    scenario.dispatcher = create_dispatcher(SessionFactory())
+
+    def configure(*, dynamics_service=None):
+        scenario.dispatcher = create_dispatcher(SessionFactory(), dynamics_service=dynamics_service)
+        return catalogue
+
+    return configure
+
+
+@pytest.mark.asyncio
+async def test_application_dispatcher_connects_selection_to_existing_db_adapters(
+    scenario, application_dispatcher,
+) -> None:
+    catalogue = application_dispatcher()
     await scenario.click("m:crypto")
     await scenario.click("b:ETH")
     await scenario.click("q:RUB")
@@ -322,3 +339,143 @@ async def test_application_dispatcher_connects_selection_to_existing_db_adapters
     assert scenario.current.payload["base_code"] == "ETH"
     assert scenario.current.payload["quote_code"] == "RUB"
     assert catalogue.await_count == 3
+
+
+DYNAMICS_NOW = datetime(2026, 12, 1, 16, 20, tzinfo=UTC)
+PERIOD_BUTTONS = ["1 день", "7 дней", "30 дней", "Назад", "Главное меню"]
+
+
+@pytest.fixture
+def history(scenario, application_dispatcher):
+    clock = create_autospec(Clock, instance=True)
+    clock.now.return_value = DYNAMICS_NOW
+    uow = create_autospec(UnitOfWork, instance=True)
+    uow.quotes = repository = create_autospec(QuoteRepository, instance=True)
+    repository.get_pair.side_effect = lambda pair_id: next(
+        (pair for pair in scenario.pairs if pair.id == pair_id), None
+    )
+
+    @asynccontextmanager
+    async def open_uow():
+        yield uow
+
+    application_dispatcher(dynamics_service=HourlyDynamicsService(open_uow, clock))
+    return repository
+
+
+async def choose_dynamics_pair(scenario, kind, base, quote):
+    await scenario.click("m:dyn")
+    await scenario.click(f"k:{kind}")
+    await scenario.click(f"b:{base}")
+    return await scenario.click(f"q:{quote}")
+
+
+def dynamics_quote(pair_id, price, quoted_at):
+    return Quote(pair_id, Decimal(price), "test", quoted_at, DYNAMICS_NOW)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "kind,base,quote,days,last_price,change,percent,direction",
+    [
+        ("fiat", "EUR", "RUB", 1, "110.12345678", "+10.12345678", "+10.123457", "рост"),
+        ("crypto", "BTC", "USD", 7, "95", "-5", "-5", "снижение"),
+        ("crypto", "ETH", "EUR", 30, "100", "0", "0", "без изменений"),
+    ],
+)
+async def test_dynamics_from_main_menu_to_result(
+    scenario, history, kind, base, quote, days, last_price, change, percent, direction,
+):
+    await scenario.command("/start")
+    calls = await choose_dynamics_pair(scenario, kind, base, quote)
+    assert choices(calls) == PERIOD_BUTTONS
+    buttons = rendered(calls).reply_markup.inline_keyboard
+    assert [row[0].callback_data for row in buttons[:3]] == [
+        f"d:{period}:{scenario.current.version}" for period in (1, 7, 30)
+    ]
+    assert all(len(row[0].callback_data.encode()) <= 64 for row in buttons)
+    pair_id = UUID(scenario.current.payload["pair_id"])
+    start = DYNAMICS_NOW - timedelta(days=days)
+    first = start + timedelta(minutes=35, seconds=17)
+    last = DYNAMICS_NOW - timedelta(minutes=20)
+    history.get_series.return_value = [
+        dynamics_quote(pair_id, "100", first),
+        dynamics_quote(pair_id, "90", first + timedelta(hours=2)),
+        dynamics_quote(pair_id, "120", last - timedelta(hours=2)),
+        dynamics_quote(pair_id, last_price, last),
+    ]
+
+    calls = await scenario.click(f"d:{days}")
+    result = rendered(calls).text
+    assert scenario.current.state == DYNAMICS_RESULT
+    assert f"{base}/{quote}" in result
+    assert f"Изменение (Δ): {change} {quote}" in result
+    assert f"Изменение (Δ%): {percent}%" in result
+    assert f"Направление: {direction}" in result
+    assert f"Минимум: 90 {quote}" in result
+    assert f"Максимум: 120 {quote}" in result
+    assert f"Фактическое начало: {first:%d.%m.%Y %H:%M:%S} UTC" in result
+    assert f"Фактический конец: {last:%d.%m.%Y %H:%M:%S} UTC" in result
+    history.get_series.assert_awaited_once_with(pair_id, start, DYNAMICS_NOW, kind="hour")
+    assert choices(calls) == ["Назад", "Главное меню"]
+
+    assert choices(await scenario.click("n:back")) == PERIOD_BUTTONS
+    assert scenario.current.state == DYNAMICS
+    assert scenario.current.payload["pair_id"] == str(pair_id)
+    await scenario.click(f"d:{days}")
+    assert rendered(await scenario.click("n:home")).text == "Главное меню"
+    assert scenario.current.state == MENU and scenario.current.payload == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind,base,quote,missing", [
+    ("fiat", "USD", "RUB", "start"),
+    ("crypto", "BTC", "EUR", "end"),
+])
+async def test_dynamics_incomplete_history_allows_retry(scenario, history, kind, base, quote, missing):
+    await choose_dynamics_pair(scenario, kind, base, quote)
+    pair_id = UUID(scenario.current.payload["pair_id"])
+    start = DYNAMICS_NOW - timedelta(days=1)
+    points = [
+        dynamics_quote(pair_id, "100", start),
+        dynamics_quote(pair_id, "105", start + timedelta(hours=12)),
+        dynamics_quote(pair_id, "95", DYNAMICS_NOW),
+    ]
+    history.get_series.return_value = points[1:] if missing == "start" else points[:-1]
+
+    calls = await scenario.click("d:1")
+    assert "Недостаточно исторических данных для анализа за весь выбранный период." in rendered(calls).text
+    assert "Изменение" not in rendered(calls).text
+    assert scenario.current.state == DYNAMICS
+    assert choices(calls) == PERIOD_BUTTONS
+
+    history.get_series.return_value = points
+    assert "Направление: снижение" in rendered(await scenario.click("d:1")).text
+
+
+@pytest.mark.asyncio
+async def test_dynamics_rejects_stale_and_invalid_period_buttons(scenario, history):
+    assert (await scenario.click("d:1"))[0].text == STALE_BUTTON
+    await choose_dynamics_pair(scenario, "fiat", "USD", "RUB")
+    before = scenario.current
+    assert (await scenario.click("d:3"))[0].text == STALE_BUTTON
+    assert (await scenario.click("d:1", version=before.version - 1))[0].text == STALE_BUTTON
+    assert (await scenario.click("d:1", actor=2, chat_id=1))[0].text == STALE_BUTTON
+    assert scenario.current == before
+    history.get_series.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_dynamics_discards_result_after_cancel(scenario, history):
+    await choose_dynamics_pair(scenario, "crypto", "BTC", "USD")
+
+    async def cancel_during_analysis(pair_id, start, end, *, kind):
+        await scenario.command("/cancel")
+        return [dynamics_quote(pair_id, "100", start), dynamics_quote(pair_id, "90", end)]
+
+    history.get_series.side_effect = cancel_during_analysis
+    calls = await scenario.click("d:1")
+
+    assert scenario.current.state == MENU and scenario.current.payload == {}
+    assert [call.text for call in calls if isinstance(call, AnswerCallbackQuery)] == [STALE_BUTTON]
+    assert not any(isinstance(call, EditMessageText) for call in calls)

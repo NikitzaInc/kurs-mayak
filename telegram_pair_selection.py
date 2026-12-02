@@ -7,7 +7,6 @@ from aiogram.dispatcher.event.bases import SkipHandler
 from aiogram.enums import ChatType
 from aiogram.types import (
     CallbackQuery,
-    InlineKeyboardButton,
     InlineKeyboardMarkup,
     Message,
 )
@@ -21,6 +20,7 @@ from telegram_menu import (
     STALE_BUTTON,
     OpenDialog,
     screen,
+    versioned_keyboard,
 )
 
 
@@ -35,6 +35,7 @@ QUOTE = "pair:quote"
 
 FIXED_KINDS = {"rate": "fiat", "crypto": "crypto"}
 KIND_NAMES = {"fiat": "Валюты", "crypto": "Криптовалюта"}
+DYNAMICS_KIND_NAMES = {"fiat": "Валютная", "crypto": "Криптовалютная"}
 
 SAME_ASSETS = "Нельзя выбрать одинаковые валюты. Выберите другую валюту."
 UNSUPPORTED_ASSET = "Актив или пара не поддерживается. Выберите значение из списка."
@@ -65,9 +66,10 @@ def selection_screen(
 
     if session.state == KIND:
         title = "Выберите тип пары"
+        kind_names = DYNAMICS_KIND_NAMES if section == "dyn" else KIND_NAMES
         buttons = [
             (name, f"k:{kind}")
-            for kind, name in KIND_NAMES.items()
+            for kind, name in kind_names.items()
             if any(pair.kind == kind for pair in pairs)
         ]
     elif session.state == BASE:
@@ -93,20 +95,7 @@ def selection_screen(
         title += "\nДоступных пар нет. Вернитесь назад или откройте главное меню."
 
     buttons.extend([("Назад", BACK), ("Главное меню", HOME)])
-
-    markup = InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(
-                    text=label,
-                    callback_data=f"{route}:{session.version}",
-                )
-            ]
-            for label, route in buttons
-        ]
-    )
-
-    return f"{SECTIONS[section]}\n{title}", markup
+    return f"{SECTIONS[section]}\n{title}", versioned_keyboard(buttons, session.version)
 
 
 def advance_selection(
