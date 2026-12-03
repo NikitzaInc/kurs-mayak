@@ -20,7 +20,8 @@ from infrastructure.providers.currencyapi import DEFAULT_BASE_URL, CurrencyApiQu
 from infrastructure.providers.market_fallbacks import MarketFallbackQuoteProvider
 from market import DEFAULT_UPDATE_TIME_UTC, FiatCacheSyncWorker, build_market
 from ports import Scheduler, SessionRepository
-from services import DynamicsService, RateService
+from services import ConversionService, DynamicsService, RateService
+from telegram_conversion import create_conversion_router
 from telegram_dynamics import DYNAMICS, create_dynamics_router, period_screen
 from telegram_menu import create_menu_router
 from telegram_pair_selection import create_pair_selection_router
@@ -58,6 +59,7 @@ def create_dispatcher(
     sessions: async_sessionmaker,
     rate_service: RateService | None = None,
     dynamics_service: DynamicsService | None = None,
+    conversion_service: ConversionService | None = None,
 ) -> Dispatcher:
     @asynccontextmanager
     async def open_dialog(
@@ -76,15 +78,23 @@ def create_dispatcher(
         if dynamics_service is not None and session.state == DYNAMICS:
             return period_screen(session)
         if rate_service is not None and session.state in RATE_TITLES:
-            return await render_rate_for_session(session, rate_service)
+            return await render_rate_for_session(
+                session, rate_service, include_conversion=conversion_service is not None
+            )
         return None
 
     dispatcher = Dispatcher()
+    if rate_service is not None and conversion_service is not None:
+        dispatcher.include_router(
+            create_conversion_router(open_dialog, rate_service, conversion_service)
+        )
     dispatcher.include_router(
         create_pair_selection_router(open_dialog, load_pairs, render_selected=render_selected)
     )
     if rate_service is not None:
-        dispatcher.include_router(create_rate_router(open_dialog, rate_service))
+        dispatcher.include_router(create_rate_router(
+            open_dialog, rate_service, include_conversion=conversion_service is not None
+        ))
     if dynamics_service is not None:
         dispatcher.include_router(create_dynamics_router(open_dialog, dynamics_service))
     dispatcher.include_router(create_menu_router(open_dialog))
@@ -136,7 +146,8 @@ async def main() -> None:
             build_dynamics=lambda _provider, open_uow, clock: HourlyDynamicsService(open_uow, clock),
             build_alerts=lambda *_: unconfigured,
             build_bot=lambda services, *_: create_dispatcher(
-                session_factory, services.market.rates, dynamics_service=services.dynamics
+                session_factory, services.market.rates, dynamics_service=services.dynamics,
+                conversion_service=services.market.conversion,
             ),
             build_worker=lambda _services, deps: FiatCacheSyncWorker(
                 currencyapi,
