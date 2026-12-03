@@ -32,12 +32,13 @@ def format_rate_value(price: Decimal) -> str:
     return text
 
 
-def _rate_keyboard(version: int) -> InlineKeyboardMarkup:
+def _rate_keyboard(version: int, *, include_conversion: bool = False) -> InlineKeyboardMarkup:
     buttons = [
         ("Обновить", REFRESH),
-        ("Назад", BACK),
-        ("Главное меню", HOME),
     ]
+    if include_conversion:
+        buttons.append(("Рассчитать", "c:start"))
+    buttons.extend([("Назад", BACK), ("Главное меню", HOME)])
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
@@ -52,7 +53,7 @@ def _rate_keyboard(version: int) -> InlineKeyboardMarkup:
 
 
 def format_rate_screen(
-    session: DialogSession, quote: Quote
+    session: DialogSession, quote: Quote, *, include_conversion: bool = False
 ) -> tuple[str, InlineKeyboardMarkup]:
     base_code = session.payload["base_code"]
     quote_code = session.payload["quote_code"]
@@ -64,20 +65,21 @@ def format_rate_screen(
         f"Источник: {quote.source}\n"
         f"Данные: {quoted_utc}"
     )
-    return text, _rate_keyboard(session.version)
+    return text, _rate_keyboard(session.version, include_conversion=include_conversion)
 
 
 def format_rate_error_screen(
-    session: DialogSession, error: AppError
+    session: DialogSession, error: AppError, *, include_conversion: bool = False
 ) -> tuple[str, InlineKeyboardMarkup]:
     base_code = session.payload["base_code"]
     quote_code = session.payload["quote_code"]
     text = f"{RATE_TITLES[session.state]}\n{base_code}/{quote_code}\n\n{error.user_message}"
-    return text, _rate_keyboard(session.version)
+    return text, _rate_keyboard(session.version, include_conversion=include_conversion)
 
 
 async def render_rate_for_session(
-    session: DialogSession, rate_service: RateService, *, refresh: bool = False
+    session: DialogSession, rate_service: RateService, *, refresh: bool = False,
+    include_conversion: bool = False,
 ) -> tuple[str, InlineKeyboardMarkup]:
     pair_id = UUID(str(session.payload["pair_id"]))
     try:
@@ -86,12 +88,12 @@ async def render_rate_for_session(
         else:
             quote = await rate_service.get_current(pair_id)
     except AppError as error:
-        return format_rate_error_screen(session, error)
-    return format_rate_screen(session, quote)
+        return format_rate_error_screen(session, error, include_conversion=include_conversion)
+    return format_rate_screen(session, quote, include_conversion=include_conversion)
 
 
 def create_rate_router(
-    open_dialog: OpenDialog, rate_service: RateService
+    open_dialog: OpenDialog, rate_service: RateService, *, include_conversion: bool = False
 ) -> Router:
     router = Router(name="telegram_rates")
 
@@ -118,7 +120,9 @@ def create_rate_router(
             await query.answer(STALE_BUTTON)
             return
 
-        title, markup = await render_rate_for_session(current, rate_service, refresh=True)
+        title, markup = await render_rate_for_session(
+            current, rate_service, refresh=True, include_conversion=include_conversion
+        )
         try:
             await message.edit_text(title, reply_markup=markup)
         except TelegramBadRequest as exc:

@@ -8,6 +8,7 @@ from uuid import UUID, uuid4
 
 from application import MarketServices
 from contracts import AppError, AssetPair, ConversionDirection, ConversionResult, ErrorCode, Quote
+from conversion import DecimalConversionService
 from ports import Clock, OpenUnitOfWork, QuoteProvider, Scheduler
 from services import ConversionService, RateService
 
@@ -262,7 +263,8 @@ def build_market(
     open_uow: OpenUnitOfWork,
     clock: Clock,
 ) -> MarketServices:
+    rates = MarketRateService(refresh_provider, open_uow, clock)
     return MarketServices(
-        rates=MarketRateService(refresh_provider, open_uow, clock),
-        conversion=_UnimplementedConversionService(),
+        rates=rates,
+        conversion=DecimalConversionService(rates, open_uow),
     )
