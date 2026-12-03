@@ -17,6 +17,7 @@ DEFAULT_UPDATE_TIME_UTC = dt_time(0, 0, tzinfo=UTC)
 DEFAULT_SYNC_WINDOW = timedelta(minutes=5)
 PAIR_NOT_FOUND_MESSAGE = "Выбранная валютная пара не найдена."
 QUOTE_UNAVAILABLE_MESSAGE = "Данные о курсе временно недоступны. Попробуйте позже."
+CRYPTO_UNAVAILABLE_MESSAGE = "Криптовалютные данные временно недоступны. Попробуйте позже."
 
 
 def latest_cycle_start(now: datetime, update_time_utc: dt_time = DEFAULT_UPDATE_TIME_UTC) -> datetime:
@@ -26,18 +27,6 @@ def latest_cycle_start(now: datetime, update_time_utc: dt_time = DEFAULT_UPDATE_
     if utc_now >= candidate:
         return candidate
     return candidate - timedelta(days=1)
-
-
-# def effective_cache_boundary(
-#     now: datetime,
-#     update_time_utc: dt_time = DEFAULT_UPDATE_TIME_UTC,
-#     sync_window: timedelta = DEFAULT_SYNC_WINDOW,
-# ) -> datetime:
-#     """Return the minimum received_at timestamp considered valid for the active daily cycle."""
-#     cycle_start = latest_cycle_start(now, update_time_utc)
-#     if now.astimezone(UTC) < cycle_start + sync_window:
-#         return cycle_start - timedelta(days=1)
-#     return cycle_start
 
 
 class _UnimplementedConversionService(ConversionService):
@@ -75,7 +64,7 @@ class MarketRateService(RateService):
         pair: AssetPair, code: ErrorCode = ErrorCode.QUOTE_UNAVAILABLE
     ) -> AppError:
         message = (
-            "Криптовалютные данные временно недоступны. Попробуйте позже."
+            CRYPTO_UNAVAILABLE_MESSAGE
             if pair.kind == "crypto"
             else QUOTE_UNAVAILABLE_MESSAGE
         )
@@ -83,34 +72,40 @@ class MarketRateService(RateService):
 
     async def get_current(self, pair_id: UUID) -> Quote:
         pair, cached = await self._read_cached(pair_id)
-        if cached is None:
-            raise self._unavailable(pair)
-        return cached
-
-    async def refresh_current(self, pair_id: UUID) -> Quote:
-        pair, cached = await self._read_cached(pair_id)
         if cached is not None and cached.is_fresh(self._clock.now()):
             return cached
 
         try:
             quotes = await self._refresh_provider.get_batch([pair])
-            quote = next((item for item in quotes if item.pair_id == pair_id), None)
-            if quote is None:
-                raise self._unavailable(pair)
-            if not quote.is_fresh(self._clock.now()):
-                raise self._unavailable(pair, ErrorCode.STALE_QUOTE)
         except AppError as error:
             if pair.kind == "crypto" and error.code in (
                 ErrorCode.QUOTE_UNAVAILABLE,
                 ErrorCode.STALE_QUOTE,
             ):
-                raise self._unavailable(pair, error.code) from error
+                raise AppError(
+                    error.code,
+                    CRYPTO_UNAVAILABLE_MESSAGE,
+                    retryable=error.retryable,
+                    correlation_id=error.correlation_id,
+                ) from error
             raise
+
+        quote = next((item for item in quotes if item.pair_id == pair_id), None)
+        if quote is None:
+            raise self._unavailable(pair)
+        if not quote.is_fresh(self._clock.now()):
+            raise self._unavailable(pair, ErrorCode.STALE_QUOTE)
 
         async with self._open_uow() as uow:
             await uow.quotes.save([quote], kind="live")
             await uow.commit()
+
+        if not quote.is_fresh(self._clock.now()):
+            raise self._unavailable(pair, ErrorCode.STALE_QUOTE)
         return quote
+
+    async def refresh_current(self, pair_id: UUID) -> Quote:
+        return await self.get_current(pair_id)
 
 
 class FiatCacheSyncWorker:

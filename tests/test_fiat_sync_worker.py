@@ -47,8 +47,13 @@ class MemoryQuoteRepo:
     async def get_pair(self, pair_id: UUID) -> AssetPair | None:
         return None
 
-    async def latest(self, pair_id: UUID, *, kind: SeriesKind) -> Quote | None:
-        return self.latest_by_pair.get(pair_id) if kind == "live" else None
+    async def latest(
+        self, pair_id: UUID, *, kind: SeriesKind, source: str | None = None
+    ) -> Quote | None:
+        quote = self.latest_by_pair.get(pair_id) if kind == "live" else None
+        if quote is not None and (source is None or quote.source == source):
+            return quote
+        return None
 
     async def get_series(
         self, pair_id: UUID, start: datetime, end: datetime, *, kind: SeriesKind
